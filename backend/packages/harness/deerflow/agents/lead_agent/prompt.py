@@ -316,12 +316,26 @@ def _build_available_subagents_description(available_names: list[str], bash_avai
     }
 
     # Lazy import moved outside loop to avoid repeated import overhead
+    from deerflow.config.agents_config import list_custom_agents
     from deerflow.subagents.registry import get_subagent_config
+
+    # Store-tier agents would otherwise cost ~2 file/DB reads per name per render
+    # (config + SOUL) inside get_subagent_config. One bulk listing covers every
+    # user agent's description; anything not found there (yaml customs) still
+    # falls back to the cheap per-name registry lookup below.
+    store_descriptions: dict[str, str] = {}
+    try:
+        store_descriptions = {agent.name: agent.description or "" for agent in list_custom_agents(user_id=user_id)}
+    except Exception:
+        logger.debug("Could not bulk-list custom agents for subagent descriptions", exc_info=True)
 
     lines = []
     for name in available_names:
         if name in builtin_descriptions:
             lines.append(f"- **{name}**: {builtin_descriptions[name]}")
+        elif name in store_descriptions:
+            desc = html.escape(store_descriptions[name].split("\n")[0].strip(), quote=False)
+            lines.append(f"- **{name}**: {desc}")
         else:
             config = get_subagent_config(name, app_config=app_config, user_id=user_id)
             if config is not None:
