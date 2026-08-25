@@ -22,6 +22,12 @@ class StreamBridgeConfig(BaseModel):
         default=256,
         description="Maximum number of events retained per run (memory bridge queue size / redis stream MAXLEN).",
     )
+    heartbeat_interval_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        allow_inf_nan=False,
+        description=("Idle seconds between stream heartbeats. Applies to SSE clients, non-streaming wait requests, and internal stream subscribers."),
+    )
     max_connections: int | None = Field(
         default=None,
         description=(
