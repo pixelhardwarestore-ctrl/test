@@ -147,11 +147,99 @@ def test_resolve_docker_bind_host_defaults_loopback_for_localhost(monkeypatch):
     assert _resolve_docker_bind_host() == "127.0.0.1"
 
 
-def test_resolve_docker_bind_host_keeps_dood_compatibility(monkeypatch):
+def test_resolve_docker_bind_host_follows_host_gateway_mapping_for_dood(monkeypatch):
+    """The bind follows what host.docker.internal actually resolves to."""
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "192.168.64.1",
+    )
 
+    assert _resolve_docker_bind_host() == "192.168.64.1"
+
+
+def test_resolve_docker_bind_host_brackets_ipv6_host_gateway(monkeypatch):
+    """An IPv6 host-gateway mapping binds the bracketed IPv6 address."""
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "[fd00::1]",
+    )
+
+    assert _resolve_docker_bind_host() == "[fd00::1]"
+
+
+def test_resolve_docker_bind_host_brackets_bare_ipv6_override(monkeypatch):
+    """A bare IPv6 literal in the override becomes a valid Docker publish host.
+
+    Docker's ``-p`` syntax requires bracketed IPv6 literals
+    (``[fd00::1]:port:8080``); operators writing the escape hatch naturally
+    give the bare address, so it must be normalized before use.
+    """
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "fd00::1")
+    assert _resolve_docker_bind_host() == "[fd00::1]"
+
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "[fd00::1]")
+    assert _resolve_docker_bind_host() == "[fd00::1]"
+
+    # IPv4 literals pass through unchanged.
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "192.168.64.1")
+    assert _resolve_docker_bind_host() == "192.168.64.1"
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "0.0.0.0")
     assert _resolve_docker_bind_host() == "0.0.0.0"
+
+
+def test_resolve_docker_bind_host_resolves_hostname_override(monkeypatch):
+    """-p requires an IP literal as the host part, so a hostname override
+    resolves to the address the daemon actually maps before use."""
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "192.168.64.1" if host == "host.docker.internal" else None,
+    )
+    assert _resolve_docker_bind_host() == "192.168.64.1"
+
+
+def test_resolve_docker_bind_host_rejects_unresolvable_hostname_override(monkeypatch):
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "not-a-resolvable-host.invalid")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: None,
+    )
+    with pytest.raises(RuntimeError, match="DEER_FLOW_SANDBOX_BIND_HOST"):
+        _resolve_docker_bind_host()
+
+
+def test_resolve_docker_bind_host_uses_discovered_bridge_gateway_when_resolution_fails(monkeypatch):
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: None,
+    )
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._docker_bridge_gateway_ip",
+        lambda: "192.168.64.1",
+    )
+
+    assert _resolve_docker_bind_host() == "192.168.64.1"
+
+
+def test_resolve_docker_bind_host_falls_back_to_static_bridge_gateway(monkeypatch):
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: None,
+    )
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._docker_bridge_gateway_ip",
+        lambda: None,
+    )
+
+    assert _resolve_docker_bind_host() == "172.17.0.1"
 
 
 def test_resolve_docker_bind_host_uses_ipv6_loopback_for_ipv6_sandbox_host(monkeypatch):
@@ -176,6 +264,29 @@ def test_resolve_docker_bind_host_allows_explicit_override(monkeypatch):
     assert _resolve_docker_bind_host() == "192.0.2.10"
 
 
+def test_resolve_docker_bind_host_allows_restoring_legacy_broad_bind(monkeypatch):
+    """DEER_FLOW_SANDBOX_BIND_HOST=0.0.0.0 restores the pre-hardening bind."""
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "0.0.0.0")
+
+    assert _resolve_docker_bind_host() == "0.0.0.0"
+
+
+def _clear_hardening_env(monkeypatch):
+    for var in (
+        "DEER_FLOW_SANDBOX_HOST",
+        "DEER_FLOW_SANDBOX_BIND_HOST",
+        "DEER_FLOW_SANDBOX_SECCOMP_UNCONFINED",
+        "DEER_FLOW_SANDBOX_SECCOMP_PROFILE",
+        "DEER_FLOW_SANDBOX_MEMORY",
+        "DEER_FLOW_SANDBOX_CPUS",
+        "DEER_FLOW_SANDBOX_PIDS_LIMIT",
+        "DEER_FLOW_SANDBOX_CONTAINER_USER",
+        "DEER_FLOW_SANDBOX_NETWORK",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def test_start_container_binds_local_docker_port_to_loopback_by_default(monkeypatch):
     backend = LocalContainerBackend(
         image="sandbox:latest",
@@ -192,7 +303,24 @@ def test_start_container_binds_local_docker_port_to_loopback_by_default(monkeypa
     assert captured_cmd[captured_cmd.index("-p") + 1] == "127.0.0.1:18080:8080"
 
 
-def test_start_container_keeps_broad_bind_for_dood_sandbox_host(monkeypatch):
+def test_start_container_brackets_bare_ipv6_bind_override(monkeypatch):
+    """A bare IPv6 override reaches -p as a bracketed, valid publish host."""
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "fd00::1")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert captured_cmd[captured_cmd.index("-p") + 1] == "[fd00::1]:18080:8080"
+
+
+def test_start_container_binds_dood_port_to_bridge_gateway(monkeypatch):
     backend = LocalContainerBackend(
         image="sandbox:latest",
         base_port=8080,
@@ -202,10 +330,14 @@ def test_start_container_keeps_broad_bind_for_dood_sandbox_host(monkeypatch):
     )
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._docker_bridge_gateway_ip",
+        lambda: "172.17.0.1",
+    )
 
     captured_cmd = _capture_start_container_command(monkeypatch, backend)
 
-    assert captured_cmd[captured_cmd.index("-p") + 1] == "0.0.0.0:18080:8080"
+    assert captured_cmd[captured_cmd.index("-p") + 1] == "172.17.0.1:18080:8080"
 
 
 def test_start_container_binds_ipv6_sandbox_host_to_ipv6_loopback(monkeypatch):
@@ -237,6 +369,208 @@ def test_start_container_keeps_apple_container_port_format(monkeypatch):
     captured_cmd = _capture_start_container_command(monkeypatch, backend, runtime="container")
 
     assert captured_cmd[captured_cmd.index("-p") + 1] == "18080:8080"
+
+
+def test_start_container_hardens_docker_run_by_default(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert "--cap-drop=ALL" in captured_cmd
+    security_opts = [captured_cmd[i + 1] for i, arg in enumerate(captured_cmd) if arg == "--security-opt"]
+    assert "no-new-privileges" in security_opts
+    # The shipped AIO image needs seccomp=unconfined for its Chromium
+    # browser (upstream FAQ), so that option stays the default; the
+    # hardening that does not break the shipped image is kept.
+    assert "seccomp=unconfined" in security_opts
+    assert captured_cmd[captured_cmd.index("--memory") + 1] == "2g"
+    assert captured_cmd[captured_cmd.index("--cpus") + 1] == "2"
+    assert captured_cmd[captured_cmd.index("--pids-limit") + 1] == "512"
+    # Opt-in-only knobs stay absent unless explicitly configured.
+    assert "--user" not in captured_cmd
+    assert "--network" not in captured_cmd
+
+
+def test_start_container_seccomp_can_opt_out_to_default_profile(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_SECCOMP_UNCONFINED", "0")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    security_opts = [captured_cmd[i + 1] for i, arg in enumerate(captured_cmd) if arg == "--security-opt"]
+    assert "seccomp=unconfined" not in security_opts
+    # The opt-out must select the built-in profile explicitly: omitting the
+    # option would inherit the daemon's (possibly unconfined) default.
+    assert "seccomp=builtin" in security_opts
+    assert "no-new-privileges" in security_opts
+
+
+def test_start_container_seccomp_profile_env_selects_custom_profile(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_SECCOMP_PROFILE", "/etc/docker/chromium-seccomp.json")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    security_opts = [captured_cmd[i + 1] for i, arg in enumerate(captured_cmd) if arg == "--security-opt"]
+    assert "seccomp=/etc/docker/chromium-seccomp.json" in security_opts
+    assert "seccomp=unconfined" not in security_opts
+    assert "no-new-privileges" in security_opts
+
+
+def test_resolve_sandbox_host_address_formats_and_filters(monkeypatch):
+    import socket as socket_module
+
+    def fake_getaddrinfo(host, port):
+        if host == "v4host":
+            return [(socket_module.AF_INET, None, None, "", ("203.0.113.7", 0))]
+        if host == "v6host":
+            return [(socket_module.AF_INET6, None, None, "", ("fd00::1%eth0", 0, 0, 0))]
+        if host == "wildcard":
+            return [(socket_module.AF_INET, None, None, "", ("0.0.0.0", 0))]
+        raise OSError("no such host")
+
+    monkeypatch.setattr("deerflow.community.aio_sandbox.local_backend.socket.getaddrinfo", fake_getaddrinfo)
+
+    from deerflow.community.aio_sandbox.local_backend import _resolve_sandbox_host_address
+
+    assert _resolve_sandbox_host_address("v4host") == "203.0.113.7"
+    # zone ids are stripped and IPv6 is bracketed for docker -p syntax
+    assert _resolve_sandbox_host_address("v6host") == "[fd00::1]"
+    # wildcard resolutions are not bindable choices
+    assert _resolve_sandbox_host_address("wildcard") is None
+    assert _resolve_sandbox_host_address("unknown.invalid") is None
+
+
+def test_start_container_resource_limits_env_override(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_MEMORY", "4g")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_CPUS", "4")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_PIDS_LIMIT", "1024")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert captured_cmd[captured_cmd.index("--memory") + 1] == "4g"
+    assert captured_cmd[captured_cmd.index("--cpus") + 1] == "4"
+    assert captured_cmd[captured_cmd.index("--pids-limit") + 1] == "1024"
+
+
+def test_start_container_resource_limits_can_be_disabled(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_MEMORY", "0")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_CPUS", "none")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_PIDS_LIMIT", "0")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert "--memory" not in captured_cmd
+    assert "--cpus" not in captured_cmd
+    assert "--pids-limit" not in captured_cmd
+
+
+def test_start_container_passes_through_user_and_network(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_CONTAINER_USER", "1000:1000")
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "deer-flow-sandbox-egress")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert captured_cmd[captured_cmd.index("--user") + 1] == "1000:1000"
+    assert captured_cmd[captured_cmd.index("--network") + 1] == "deer-flow-sandbox-egress"
+
+
+def test_start_container_rejects_host_networking(monkeypatch):
+    """host mode discards -p/--publish, voiding the hardened bind and
+    re-exposing the unauthenticated exec API on the host's interfaces."""
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "host")
+
+    with pytest.raises(RuntimeError, match="DEER_FLOW_SANDBOX_NETWORK"):
+        _capture_start_container_command(monkeypatch, backend)
+
+
+def test_start_container_rejects_shared_container_network_namespace(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_NETWORK", "container:gateway")
+
+    with pytest.raises(RuntimeError, match="DEER_FLOW_SANDBOX_NETWORK"):
+        _capture_start_container_command(monkeypatch, backend)
+
+
+def test_start_container_does_not_add_docker_hardening_to_apple_container(monkeypatch):
+    """Apple Container's CLI does not support the Docker hardening flags."""
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+    )
+    _clear_hardening_env(monkeypatch)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_BIND_HOST", "127.0.0.1")
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend, runtime="container")
+
+    assert "--cap-drop=ALL" not in captured_cmd
+    assert "--security-opt" not in captured_cmd
+    assert "--memory" not in captured_cmd
+    assert "--cpus" not in captured_cmd
+    assert "--pids-limit" not in captured_cmd
 
 
 def _backend_for_inspect_tests() -> LocalContainerBackend:
