@@ -1366,6 +1366,206 @@ async def test_get_session_cancelled_while_initializing_does_not_leak():
     assert not leaked, "owner task must not be left pending after cancellation"
 
 
+@pytest.mark.asyncio
+async def test_get_session_cancelled_during_eviction_teardown_does_not_leak():
+    """Cancelling get_session while it awaits an evicted session's teardown
+    must not orphan the just-created owner task.
+
+    The in-flight record and owner task are published before the Phase-2
+    eviction awaits, so a caller cancelled there — routine, since both
+    production call sites wrap get_session in asyncio.wait_for(
+    session_init_timeout) — would otherwise leak the owner: it finishes
+    initialize(), publishes ready, and blocks on close_evt forever, invisible
+    to LRU eviction, which only scans _entries.
+    """
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 1
+
+    # A pre-registered LRU victim whose teardown hangs (wedged server): the
+    # creator parks in Phase 2 awaiting it, so the cancel below is guaranteed
+    # to land between publishing the in-flight record and Phase 3.
+    victim_hang = asyncio.Event()
+
+    async def victim_owner() -> None:
+        await victim_hang.wait()
+
+    loop = asyncio.get_running_loop()
+    victim_task = asyncio.create_task(victim_owner())
+    pool._entries[("victim", "scope")] = (MagicMock(), loop, victim_task, asyncio.Event())
+
+    gate = asyncio.Event()
+    cms: list[_BlockingInitCm] = []
+    call: asyncio.Task | None = None
+
+    def make_cm(*args, **kwargs):
+        cm = _BlockingInitCm(gate)
+        cms.append(cm)
+        return cm
+
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+            call = asyncio.create_task(pool.get_session("srv", "scope-2", {"transport": "stdio", "command": "x", "args": []}))
+            # The creator publishes its in-flight record before awaiting the
+            # hung victim, so this is deterministic.
+            for _ in range(100):
+                if ("srv", "scope-2") in pool._inflight:
+                    break
+                await asyncio.sleep(0.01)
+            assert ("srv", "scope-2") in pool._inflight
+            await asyncio.sleep(0.02)
+
+            call.cancel()
+            # On the bug, the caller's cancellation is swallowed by the
+            # eviction teardown and the task never finishes; the shield keeps
+            # the timeout from cancelling it so the hang is observable.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(call), timeout=5.0)
+
+        # The orphaned owner must have been torn down: its __aexit__ ran even
+        # though initialize() was never released.
+        for _ in range(50):
+            if cms and cms[0].closed:
+                break
+            await asyncio.sleep(0.01)
+        assert cms, "owner task must have been created"
+        assert cms[0].closed, "owner must run __aexit__ after Phase-2 cancellation"
+        assert ("srv", "scope-2") not in pool._inflight
+
+        current = asyncio.current_task()
+        leaked = [t for t in asyncio.all_tasks() if t is not current and not t.done() and "_run_session" in str(t.get_coro())]
+        assert not leaked, "owner task must not be left pending after Phase-2 cancellation"
+    finally:
+        if call is not None and not call.done():
+            call.cancel()
+        victim_hang.set()
+        victim_task.cancel()
+        try:
+            await victim_task
+        except BaseException:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_eviction_teardown_completes_normally_then_session_is_returned():
+    """Non-cancelled path: eviction teardown runs to completion and the caller
+    proceeds to Phase 3 unchanged — guards the Phase-2 try/except against
+    happy-path drift."""
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 1
+
+    class CmFactory:
+        def __init__(self):
+            self.closed = False
+
+        async def __aenter__(self):
+            return AsyncMock()
+
+        async def __aexit__(self, *args):
+            self.closed = True
+            return False
+
+    cms: list[CmFactory] = []
+
+    def make_cm(*a, **kw):
+        cm = CmFactory()
+        cms.append(cm)
+        return cm
+
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        first = await pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []})
+        # Pool is full (1): this call evicts t1 through Phase 2 and then
+        # returns the fresh session through Phase 3/4.
+        second = await pool.get_session("s", "t2", {"transport": "stdio", "command": "x", "args": []})
+
+    assert first is not second
+    assert cms[0].closed, "evicted owner must complete teardown before the caller proceeds"
+    assert ("s", "t2") in pool._entries
+    assert ("s", "t1") not in pool._entries
+
+
+@pytest.mark.asyncio
+async def test_close_scope_does_not_cancel_owner_already_unwinding_in_aexit():
+    """A failed in-flight owner is already running __aexit__ in its own task;
+    the close paths must not cancel it — the cancel would interrupt that
+    in-task cleanup and the exit would never finish."""
+    pool = MCPSessionPool()
+    cms: list[_InitFailCm] = []
+
+    def make_cm(*args, **kwargs):
+        cm = _InitFailCm()
+        cms.append(cm)
+        return cm
+
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        call = asyncio.create_task(pool.get_session("s", "t1", {"transport": "stdio", "command": "x", "args": []}))
+        # Wait until the owner failed initialize() and entered its slow __aexit__.
+        for _ in range(100):
+            if cms and cms[0].exit_started:
+                break
+            await asyncio.sleep(0.01)
+        assert cms and cms[0].exit_started, "owner must reach its slow __aexit__ first"
+
+        await pool.close_scope("t1")
+
+        with pytest.raises(RuntimeError):
+            await call
+
+    assert cms[0].closed is True, "close_scope must not cancel an owner already unwinding in __aexit__"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_close_scope_does_not_strand_other_removed_owners():
+    """Cancelling close_scope mid-teardown must not strand the other owners it
+    already removed from the registry: every removed owner gets its close
+    signal before any teardown is awaited."""
+    pool = MCPSessionPool()
+    loop = asyncio.get_running_loop()
+
+    first_hang = asyncio.Event()  # first owner's slow teardown stand-in
+    first_close = asyncio.Event()
+    second_close = asyncio.Event()
+    second_done = asyncio.Event()
+
+    async def first_owner() -> None:
+        await first_close.wait()
+        await first_hang.wait()
+
+    async def second_owner() -> None:
+        await second_close.wait()
+        second_done.set()
+
+    first_task = asyncio.create_task(first_owner())
+    second_task = asyncio.create_task(second_owner())
+    pool._entries[("s1", "scope")] = (MagicMock(), loop, first_task, first_close)
+    pool._entries[("s2", "scope")] = (MagicMock(), loop, second_task, second_close)
+
+    closer = asyncio.create_task(pool.close_scope("scope"))
+    # Let the closer reach its teardown await (both signals are already out).
+    for _ in range(100):
+        if first_close.is_set() and second_close.is_set():
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.02)
+
+    closer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closer
+
+    assert second_close.is_set(), "every removed owner must be signalled before teardown awaits"
+    for _ in range(100):
+        if second_done.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert second_done.is_set(), "the second owner must finish its own teardown"
+
+    first_hang.set()
+    first_task.cancel()
+    try:
+        await first_task
+    except BaseException:
+        pass
+
+
 class _InitFailCm:
     """Fake session CM whose ``initialize`` fails, with a slow ``__aexit__``.
 
