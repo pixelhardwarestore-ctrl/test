@@ -149,10 +149,13 @@ class MCPSessionPool:
         # Phase 1: inspect/mutate the registry under the thread lock (no awaits).
         # Decide one of three outcomes atomically: return an existing session,
         # join an in-flight creation, or become the creator for this key.
-        # Each item: (loop, owner_task, close_event, cancel). ``cancel`` is True
-        # for in-flight creations, whose owner may be blocked inside
-        # ``initialize()`` where close_evt cannot wake it — it must be cancelled.
-        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event, bool]] = []
+        # Each item: (loop, owner_task, close_event, cancel, ready_future).
+        # ``cancel`` is True for in-flight creations, whose owner may be blocked
+        # inside ``initialize()`` where close_evt cannot wake it — it must be
+        # cancelled (guarded: never when the owner already failed and is
+        # unwinding in __aexit__). ``ready`` is the creation's future, used only
+        # for that guard.
+        evicted: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event, bool, asyncio.Future[ClientSession] | None]] = []
         join: asyncio.Future[ClientSession] | None = None
         ready: asyncio.Future[ClientSession] | None = None
         close_evt: asyncio.Event | None = None
@@ -165,7 +168,7 @@ class MCPSessionPool:
                     return session
                 # Session belongs to a different/closed event loop – evict it.
                 self._entries.pop(key)
-                evicted.append((loop, ent_task, ent_close, False))
+                evicted.append((loop, ent_task, ent_close, False, None))
 
             inflight = self._inflight.get(key)
             if inflight is not None and inflight[0] is current_loop and not inflight[0].is_closed():
@@ -180,7 +183,7 @@ class MCPSessionPool:
                     # wake it), it must be cancelled. We then create a fresh
                     # session here.
                     self._inflight.pop(key)
-                    evicted.append((inflight[0], inflight[2], inflight[3], True))
+                    evicted.append((inflight[0], inflight[2], inflight[3], True, inflight[1]))
                 # Become the creator: publish an in-flight record before any
                 # await so concurrent callers join us instead of racing.
                 ready = current_loop.create_future()
@@ -192,20 +195,49 @@ class MCPSessionPool:
             while len(self._entries) >= self.MAX_SESSIONS:
                 oldest_key, (_, loop, ent_task, ent_close) = next(iter(self._entries.items()))
                 self._entries.pop(oldest_key)
-                evicted.append((loop, ent_task, ent_close, False))
+                evicted.append((loop, ent_task, ent_close, False, None))
 
-        # Phase 2: shut down evicted sessions/creations. Same-loop owners are
-        # awaited so they finish deterministically; foreign-loop owners are
-        # routed to their own loop. In every case the owner task — never this
-        # one — runs __aexit__. In-flight owners are cancelled (cancel=True) so a
-        # blocking initialize() cannot leave them hung.
-        for loop, ent_task, ent_close, cancel in evicted:
-            if loop is current_loop and not loop.is_closed():
-                await self._shutdown(ent_close, ent_task, cancel)
-            elif cancel:
-                await self._shutdown_entry(loop, ent_task, ent_close, cancel=True)
-            else:
-                self._signal_close(loop, ent_close)
+        # Phase 2: shut down evicted sessions/creations. Signal EVERY removed
+        # owner first — the signal loop contains no awaits, so it completes
+        # atomically and a cancellation during the teardown awaits below can
+        # never strand an owner that was already removed from the registries.
+        # Then await teardowns (same-loop deterministically; foreign-loop
+        # in-flight creations routed to their loop). In every case the owner
+        # task — never this one — runs __aexit__.
+        for loop, ent_task, ent_close, cancel, ent_ready in evicted:
+            self._signal_close(loop, ent_close)
+            if cancel and not self._owner_unwinding_after_failure(ent_ready):
+                self._cancel_owner(loop, ent_task)
+        try:
+            for loop, ent_task, ent_close, cancel, ent_ready in evicted:
+                if loop is current_loop and not loop.is_closed():
+                    await self._shutdown(ent_close, ent_task, cancel=False, ready=ent_ready)
+                elif cancel:
+                    await self._shutdown_entry(loop, ent_task, ent_close, cancel=False, ready=ent_ready)
+                # else: foreign-loop registered entry — already signalled above;
+                # its teardown completes on its own loop.
+        except BaseException:
+            # We may already be the creator for ``key``: the in-flight record
+            # and owner task were published under the lock *before* these
+            # awaits. A cancellation here (routine — both production call
+            # sites wrap get_session in asyncio.wait_for(session_init_timeout))
+            # would otherwise orphan that owner: it finishes initialize(),
+            # publishes ready, and blocks on close_evt forever — invisible to
+            # LRU eviction, which only scans _entries. Unwind exactly like the
+            # Phase-3 path. Every evicted owner was already signalled in the
+            # atomic loop above, so skipping the remaining teardown *awaits*
+            # (not signals) on unwind is safe: each victim still tears down in
+            # its own task.
+            if task is not None:
+                assert ready is not None and close_evt is not None
+                try:
+                    await self._shutdown(close_evt, task, cancel=True, ready=ready)
+                except BaseException:
+                    logger.debug("Owner teardown interrupted during eviction unwind", exc_info=True)
+                with self._lock:
+                    if self._inflight.get(key) == (current_loop, ready, task, close_evt):
+                        self._inflight.pop(key)
+            raise
 
         # Phase 2b: a concurrent creation for this key is already in progress on
         # this loop — share its result rather than create a duplicate session.
@@ -257,7 +289,7 @@ class MCPSessionPool:
                 self._inflight.pop(key)
                 self._entries[key] = (session, current_loop, task, close_evt)
         if not still_ours:
-            await self._shutdown(close_evt, task)
+            await self._shutdown(close_evt, task, ready=ready)
             raise asyncio.CancelledError("MCP session pool was closed while the session was being created")
         logger.info("Created persistent MCP session for %s/%s", server_name, scope_key)
         return session
@@ -281,25 +313,85 @@ class MCPSessionPool:
             # Loop was closed between the is_closed() check and now.
             pass
 
+    @staticmethod
+    def _owner_unwinding_after_failure(ready: asyncio.Future[ClientSession] | None) -> bool:
+        """True when the owner already failed and is running ``__aexit__``.
+
+        Cancelling such an owner would interrupt that in-task cleanup — the
+        same-task exit anyio requires — so callers must skip the cancel.
+        """
+        return ready is not None and ready.done() and not ready.cancelled() and ready.exception() is not None
+
+    @staticmethod
+    def _cancel_owner(loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any]) -> None:
+        """Thread-safe cancel of an owner task on its owning loop."""
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _track_owner_teardown(task: asyncio.Task[Any]) -> None:
+        """Keep an owner's teardown observable after its awaiter was cancelled.
+
+        The awaiter unwinds, but the owner still has to finish ``__aexit__`` in
+        its own task; the reaper awaits that completion so exceptions are
+        retrieved and the teardown stays observable instead of dangling.
+        """
+
+        async def _reap() -> None:
+            try:
+                await task
+            except BaseException:
+                logger.debug("Owner task ended after caller cancellation", exc_info=True)
+
+        try:
+            asyncio.get_running_loop().create_task(_reap(), name=f"mcp-session-owner-reap:{task.get_name()}")
+        except RuntimeError:
+            pass
+
     async def _shutdown(
         self,
         close_evt: asyncio.Event,
         task: asyncio.Task[Any],
         cancel: bool = False,
+        ready: asyncio.Future[ClientSession] | None = None,
     ) -> None:
         """Signal an owner task and wait for it to finish (runs on its loop).
 
         ``cancel=True`` is used for in-flight creations: the owner task may be
         blocked inside ``initialize()`` where ``close_evt`` cannot wake it, so it
-        must be cancelled. Its ``finally`` block still runs ``__aexit__`` in its
-        own task, satisfying anyio's same-task cancel-scope requirement.
+        must be cancelled — unless it already failed and is unwinding in its
+        ``finally`` block (``ready`` carries an exception), where a cancel would
+        interrupt the in-task ``__aexit__``. The exit always runs in the owner
+        task itself, satisfying anyio's same-task cancel-scope requirement.
+
+        The await is shielded: a cancellation of *this* awaiting task
+        propagates immediately without cancelling the owner, whose teardown
+        keeps running under a tracked reaper task. The victim's own
+        cancellation or exception is swallowed and logged as before.
         """
         close_evt.set()
-        if cancel:
+        if cancel and not self._owner_unwinding_after_failure(ready):
             task.cancel()
+        caller = asyncio.current_task()
+        caller_cancels = caller.cancelling() if caller is not None else 0
         try:
-            await task
-        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # ``shield`` surfaces the victim's cancellation (we cancelled it
+            # above, or someone else did). But if the count rose, the
+            # cancellation belongs to US — the awaiting task was cancelled
+            # while waiting (e.g. a get_session parked in eviction teardown
+            # under asyncio.wait_for). Propagate it while keeping the owner's
+            # teardown tracked so __aexit__ still completes.
+            if caller is not None and caller.cancelling() > caller_cancels:
+                self._track_owner_teardown(task)
+                raise
+            logger.debug("Owner task cancelled during shutdown")
+        except Exception:
             logger.debug("Owner task ended during shutdown", exc_info=True)
 
     async def _shutdown_entry(
@@ -308,15 +400,16 @@ class MCPSessionPool:
         task: asyncio.Task[Any],
         close_evt: asyncio.Event,
         cancel: bool = False,
+        ready: asyncio.Future[ClientSession] | None = None,
     ) -> None:
         """Shut down one entry, routing the close to its owning loop."""
         if loop.is_closed():
             return
         current_loop = asyncio.get_running_loop()
         if loop is current_loop:
-            await self._shutdown(close_evt, task, cancel)
+            await self._shutdown(close_evt, task, cancel, ready=ready)
         elif loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(self._shutdown(close_evt, task, cancel), loop)
+            future = asyncio.run_coroutine_threadsafe(self._shutdown(close_evt, task, cancel, ready=ready), loop)
             try:
                 await asyncio.wrap_future(future)
             except Exception:
@@ -339,6 +432,31 @@ class MCPSessionPool:
                 except RuntimeError:
                     pass
 
+    async def _close_owners(
+        self,
+        entries: list[tuple[ClientSession, asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event]],
+        inflight: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[ClientSession], asyncio.Task[Any], asyncio.Event]],
+    ) -> None:
+        """Shut down already-removed owners: signal all first, then await.
+
+        Signalling every removed owner BEFORE awaiting any teardown guarantees
+        a cancellation of the close call can never strand an owner that is no
+        longer reachable through the registries: each has its close event (and,
+        for in-flight creations, its guarded cancel) in hand and tears down in
+        its own task regardless. The awaiting phase adds best-effort
+        determinism on top; skipping the remaining awaits on unwind is safe.
+        """
+        for _session, loop, ent_task, ent_close in entries:
+            self._signal_close(loop, ent_close)
+        for loop, ent_ready, ent_task, ent_close in inflight:
+            self._signal_close(loop, ent_close)
+            if not self._owner_unwinding_after_failure(ent_ready):
+                self._cancel_owner(loop, ent_task)
+        for _session, loop, ent_task, ent_close in entries:
+            await self._shutdown_entry(loop, ent_task, ent_close)
+        for loop, ent_ready, ent_task, ent_close in inflight:
+            await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+
     async def close_scope(self, scope_key: str) -> None:
         """Close all sessions for a given scope (e.g. thread_id)."""
         with self._lock:
@@ -346,10 +464,7 @@ class MCPSessionPool:
             entries = [(self._entries.pop(k)) for k in keys]
             inflight_keys = [k for k in self._inflight if k[1] == scope_key]
             inflight = [self._inflight.pop(k) for k in inflight_keys]
-        for _session, loop, task, close_evt in entries:
-            await self._shutdown_entry(loop, task, close_evt)
-        for loop, _ready, task, close_evt in inflight:
-            await self._shutdown_entry(loop, task, close_evt, cancel=True)
+        await self._close_owners(entries, inflight)
 
     async def close_session(self, server_name: str, scope_key: str) -> None:
         """Close one exact server/scope session so a retry reconnects cleanly."""
@@ -357,12 +472,7 @@ class MCPSessionPool:
         with self._lock:
             entry = self._entries.pop(key, None)
             inflight = self._inflight.pop(key, None)
-        if entry is not None:
-            _session, loop, task, close_evt = entry
-            await self._shutdown_entry(loop, task, close_evt)
-        if inflight is not None:
-            loop, _ready, task, close_evt = inflight
-            await self._shutdown_entry(loop, task, close_evt, cancel=True)
+        await self._close_owners([entry] if entry is not None else [], [inflight] if inflight is not None else [])
 
     async def close_server(self, server_name: str) -> None:
         """Close all sessions for a given server."""
@@ -371,10 +481,7 @@ class MCPSessionPool:
             entries = [(self._entries.pop(k)) for k in keys]
             inflight_keys = [k for k in self._inflight if k[0] == server_name]
             inflight = [self._inflight.pop(k) for k in inflight_keys]
-        for _session, loop, task, close_evt in entries:
-            await self._shutdown_entry(loop, task, close_evt)
-        for loop, _ready, task, close_evt in inflight:
-            await self._shutdown_entry(loop, task, close_evt, cancel=True)
+        await self._close_owners(entries, inflight)
 
     async def close_all(self) -> None:
         """Close every managed session."""
@@ -383,10 +490,7 @@ class MCPSessionPool:
             self._entries.clear()
             inflight = list(self._inflight.values())
             self._inflight.clear()
-        for _session, loop, task, close_evt in entries:
-            await self._shutdown_entry(loop, task, close_evt)
-        for loop, _ready, task, close_evt in inflight:
-            await self._shutdown_entry(loop, task, close_evt, cancel=True)
+        await self._close_owners(entries, inflight)
 
     def close_all_sync(self) -> None:
         """Close all sessions on their owning event loops (synchronous).
@@ -414,9 +518,11 @@ class MCPSessionPool:
             self._inflight.clear()
 
         # Entries are initialized (gentle close_evt path). In-flight creations
-        # may be blocked mid-init, so they are cancelled to unblock teardown.
+        # may be blocked mid-init, so they are cancelled to unblock teardown —
+        # unless the owner already failed and is unwinding in __aexit__, where a
+        # cancel would interrupt that cleanup.
         owners = [(loop, task, close_evt, False) for _s, loop, task, close_evt in entries]
-        owners += [(loop, task, close_evt, True) for loop, _r, task, close_evt in inflight]
+        owners += [(loop, task, ent_close, not self._owner_unwinding_after_failure(ent_ready)) for loop, ent_ready, task, ent_close in inflight]
         try:
             current_running_loop = asyncio.get_running_loop()
         except RuntimeError:
