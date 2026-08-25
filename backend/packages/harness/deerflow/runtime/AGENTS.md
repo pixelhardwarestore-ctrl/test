@@ -142,3 +142,80 @@ PYTHONPATH=. uv run python scripts/benchmark/checkpoint/bench_production.py \
 PYTHONPATH=. uv run python scripts/benchmark/checkpoint/summarize_production.py \
   /tmp/production-bench.jsonl
 ```
+
+### Bounded Cancellation Drains
+
+Source map (paths relative to `backend/`):
+`packages/harness/deerflow/runtime/cancellation.py` provides the shared absolute-
+deadline wait primitive; `app/mcp_tasks/service.py` owns MCP claim, batch,
+release, and stop handoffs; `packages/harness/deerflow/runtime/journal.py` owns
+event-store writes; and `packages/harness/deerflow/runtime/runs/manager.py` owns
+run cancellation, finalization, and shutdown. Inner-vs-outer cancellation
+predicates remain in the MCP service.
+
+Cancellation drains and `McpTaskService.stop()` currently use the module-local
+`_CANCELLATION_DRAIN_TIMEOUT_SECONDS = 5.0` monotonic deadline (`loop.time()`);
+this constant does not define `RunManager.shutdown`. Repeated caller cancellation
+is absorbed while the same absolute deadline remains in force; cancellation never
+renews the wait. When caller-cancellation draining times out:
+the exact asyncio operation task remains retained by the subsystem-owned registry after timeout.
+The original `CancelledError` is re-raised, while
+normal `McpTaskService.stop()` and `RunManager.shutdown()` record/log the
+deadline and return as retained work continues. `RunManager.shutdown(timeout=5.0)`
+keeps a caller-provided hard total budget (the default is overrideable), computes
+one absolute deadline, and gives nested waits only the remaining time. The
+retained owner consumes the eventual success, failure, or cancellation exactly
+once; it must not blindly retry or requeue an operation whose durable outcome is
+unknown.
+
+RunManager applies its caller-provided shutdown hard total budget across
+cancellation-cleanup producers, manager-lock waiters, in-flight run
+cancellation, heartbeat stop, orphan recovery, and trailing interrupted-status
+persistence. Lock waiters are
+cancelled once, tracked until a late result arrives, and release the manager
+lock at most once if they acquire it after the foreground deadline. Heartbeat
+and orphan tasks keep one background owner after a timed-out stop, while late
+failures are consumed once. Shutdown preserves a run's real final outcome when
+it settles during the drain and only marks/persists `interrupted` for work that
+did not settle.
+
+MCP claimed batches run under a shielded supervisor. Each record has one
+release state and sibling release tasks start concurrently, so started and
+never-started records are released exactly once. Ordinary retry release and
+cancellation release are mutually exclusive. Inner self-cancellation is
+consumed and logged at the task boundary without killing the poller; an outer
+cancellation keeps its original signal and releases the whole batch without
+duplicating child cleanup. Claim cancellation uses the same inner-vs-outer
+predicate: a self-cancelled claim is consumed only when no caller cancellation
+is pending, otherwise the caller's cancellation wins. Notification cancellation
+does not enter ordinary retry handling. The supervisor task, every child task,
+and every ordinary or cancellation release task are retrieved and their
+terminal success, failure, or cancellation is consumed exactly once. Poll,
+cancellation, and notification batch results are observed and recorded at the
+per-record boundary; unexpected child failures are logged with that record's
+task ID, and notification failures enter that record's release handling.
+Supervisor, release, and background-ownership failures receive one contextual
+log. Successful completion clears task ownership without emitting a second log.
+
+`McpTaskService.stop()` establishes one absolute `loop.time()` deadline for the
+poller cleanup. Repeated or concurrent `stop()` calls reuse that deadline and
+do not recancel the same poller. If the deadline expires, the poller remains
+supervised in the background; `start()` will not create an overlapping poller
+while that owner is still live.
+
+### Cancellation-Safe Run Journal Writes
+
+`RunJournal` transfers each detached batch to a dedicated `put_batch` task and
+shields that task from caller cancellation. Threshold flushes and the worker's
+final explicit `flush()` serialize all pending and detached predecessors before
+starting a later write; a normal, uncancelled flush may wait for that serialized
+predecessor. A later flush that is itself cancelled only observes predecessors
+through its bounded drain deadline. A successful write is discarded from the
+detached registry; a late explicit failure or self-cancellation prepends its
+batch exactly once. No automatic retry is launched. If the write remains
+ambiguous after its drain deadline, ownership stays with its supervised
+background task until the final result, so a JSONL `to_thread` append or
+database commit cannot be duplicated by a blind retry. If a scheduled flush is
+cancelled before its first coroutine step, its completion callback restores the
+still-unowned detached batch instead. Do not reintroduce a direct
+`except CancelledError: requeue` around event-store writes.
