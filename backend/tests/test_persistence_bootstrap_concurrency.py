@@ -28,7 +28,7 @@ from deerflow.persistence.bootstrap import bootstrap_schema
 pytestmark = pytest.mark.asyncio
 
 
-HEAD = "0016_subagent_batches"
+HEAD = "0017_user_preferences"
 
 
 def _url(tmp_path: Path) -> str:
