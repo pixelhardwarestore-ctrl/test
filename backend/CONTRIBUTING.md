@@ -284,21 +284,33 @@ class MyMiddleware(AgentMiddleware[AgentState]):
     """Middleware description."""
 
     def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        """Runs before each model call. Return a dict of state updates, or None."""
+        """Run before each model call."""
+        print(f"Model input contains {len(state.get('messages', []))} messages")
         return None
 
     def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        """Runs after each model call. Inspect or modify the result."""
+        """Run after each model call."""
+        messages = state.get("messages", [])
+        last_message = messages[-1] if messages else None
+        print(f"Last message type: {type(last_message).__name__ if last_message else 'none'}")
         return None
 ```
 
-2. Register via `custom_middlewares` when building the agent:
+2. Register the zero-argument middleware class in `config.yaml`:
 
-```python
-middlewares = build_middlewares(
-    config, model_name, custom_middlewares=[MyMiddleware()], ...
-)
+```yaml
+extensions:
+  middlewares:
+    - deerflow.agents.middlewares.my_middleware:MyMiddleware
 ```
+
+Configured middleware runs in both the lead-agent and subagent pipelines after
+the built-in middleware and optional loop/token guards, but before the
+terminal-response, safety, and clarification tail. Treat middleware class paths
+as trusted operator configuration because loading one executes Python code.
+Embedded callers can instead pass middleware instances through
+`DeerFlowClient(middlewares=[...])` or
+`create_deerflow_agent(extra_middleware=[...])`.
 
 ### Adding New API Endpoints
 
