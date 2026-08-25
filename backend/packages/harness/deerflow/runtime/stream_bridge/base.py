@@ -8,9 +8,12 @@ architecture.
 from __future__ import annotations
 
 import abc
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,23 @@ class StreamBridge(abc.ABC):
 
     supports_cross_process: bool = False
 
+    def __init__(self, *, heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS) -> None:
+        if isinstance(heartbeat_interval, bool) or not isinstance(heartbeat_interval, (int, float)) or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
+            raise ValueError("heartbeat_interval must be a positive finite number")
+        self._heartbeat_interval = float(heartbeat_interval)
+
+    @property
+    def heartbeat_interval(self) -> float:
+        """Default number of idle seconds between subscriber heartbeats."""
+        return self._heartbeat_interval
+
+    def _resolve_heartbeat_interval(self, heartbeat_interval: float | None) -> float:
+        if heartbeat_interval is None:
+            return self._heartbeat_interval
+        if isinstance(heartbeat_interval, bool) or not isinstance(heartbeat_interval, (int, float)) or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
+            raise ValueError("heartbeat_interval must be a positive finite number")
+        return float(heartbeat_interval)
+
     @abc.abstractmethod
     async def publish(self, run_id: str, event: str, data: Any) -> None:
         """Enqueue a single event for *run_id* (producer side)."""
@@ -69,14 +89,15 @@ class StreamBridge(abc.ABC):
         run_id: str,
         *,
         last_event_id: str | None = None,
-        heartbeat_interval: float = 15.0,
+        heartbeat_interval: float | None = None,
     ) -> AsyncIterator[StreamItem]:
         """Async iterator that yields events for *run_id* (consumer side).
 
         Yields :data:`HEARTBEAT_SENTINEL` when no event arrives within
-        *heartbeat_interval* seconds.  Yields :data:`END_SENTINEL` once
-        the producer calls :meth:`publish_end`. Yields :class:`StreamGap` and
-        stops when the subscriber has fallen behind retained history.
+        *heartbeat_interval* seconds, or the bridge's configured default when
+        omitted. Yields :data:`END_SENTINEL` once the producer calls
+        :meth:`publish_end`. Yields :class:`StreamGap` and stops when the
+        subscriber has fallen behind retained history.
         """
 
     @abc.abstractmethod
